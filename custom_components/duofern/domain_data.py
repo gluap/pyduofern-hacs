@@ -1,4 +1,4 @@
-from typing import TypedDict, cast
+from typing import Callable, NotRequired, TypedDict, cast
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import Entity
@@ -11,6 +11,7 @@ class DuofernDomainData(TypedDict):
     stick: DuofernStickThreaded
     devices: dict[str, Entity]
     deviceByHassId: dict[str, Entity]
+    remove_start_listener: NotRequired[Callable[[], None]]
 
 
 def getDuofernStick(hass: HomeAssistant) -> DuofernStickThreaded:

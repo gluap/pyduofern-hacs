@@ -1,7 +1,7 @@
-import asyncio
 import logging
 import os
-import re
+import time
+from functools import partial
 from typing import Any
 
 # from homeassistant.const import 'serial_port', 'config_file', 'code'
@@ -10,29 +10,18 @@ from homeassistant.config_entries import ConfigEntry
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.helpers import entity_registry
 
 from pyduofern.duofern_stick import DuofernStickThreaded
-
-from custom_components.duofern.domain_data import getDuofernStick, setupDomainData
-
-# found advice in the homeassistant creating components manual
-# https://home-assistant.io/developers/creating_components/
-# Import the device class from the component that you want to support
-
-# Home Assistant depends on 3rd party packages for API specific code.
-REQUIREMENTS = ['pyduofern==0.34.1']
 
 _LOGGER = logging.getLogger(__name__)
 
 from .const import DOMAIN, DUOFERN_COMPONENTS
-from .domain_data import _getData
-from custom_components.duofern.domain_data import getDuofernStick, isDeviceSetUp, saveDeviceAsSetUp, unsetupDevice
+from .domain_data import getDuofernStick, setupDomainData
 
 from homeassistant.helpers.device_registry import DeviceEntry
 
 SERVICES = ['start_pairing', 'start_unpairing', 'clean_config', 'dump_device_state', 'ask_for_update',
-            'set_update_interval']
+            'set_update_interval', 'sync_devices']
 
 # Validation of the user's configuration
 CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
@@ -57,39 +46,25 @@ async def async_remove_config_entry_device(
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Unload deCONZ config entry."""
+    """Unload platforms and release the serial connection."""
+    if not await hass.config_entries.async_unload_platforms(config_entry, DUOFERN_COMPONENTS):
+        return False
 
-    stick = getDuofernStick(hass)
-    stick.sync_devices()
-    stick.stop()
+    data = hass.data.get(DOMAIN)
+    if data is None:
+        return True
+
+    async_unload_services(hass)
+    remove_start_listener = data.pop('remove_start_listener', None)
+    if remove_start_listener is not None:
+        remove_start_listener()
+
+    stick = data['stick']
     try:
-        stick.serial_connection.close()
-    except:
-        _LOGGER.exception("closing serial connection failed")
-
-    await asyncio.sleep(0.5)
-
-
-
-    for duofernDevice in stick.config['devices']:
-        _LOGGER.info(f"unsetting up device {duofernDevice}")
-        duofernId: str = duofernDevice['id']
-        if not isDeviceSetUp(hass, duofernId):
-            continue
-        _LOGGER.info(f"unsetting up device {duofernDevice}")
-        unsetupDevice(hass, duofernId)
-
-    for component in DUOFERN_COMPONENTS:
-        await hass.config_entries.async_forward_entry_unload(config_entry, component)
-
-
-
-    newstick = DuofernStickThreaded(serial_port=stick.port, system_code=stick.system_code,
-                                    config_file_json=stick.config_file,
-                                    ephemeral=False)
-    newstick.start()
-    hass.data[DOMAIN]['stick'] = newstick
-    del stick
+        await hass.async_add_executor_job(_stop_stick, stick)
+    finally:
+        if hass.data.get(DOMAIN, {}).get('stick') is stick:
+            hass.data.pop(DOMAIN, None)
 
     return True
 
@@ -101,45 +76,86 @@ def async_unload_services(hass: HomeAssistant) -> None:
 
 
 def setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Setup the duofern stick for communicating with the duofern devices via entities"""
-    configEntries = hass.config_entries.async_entries(DOMAIN)
-    if len(configEntries) == 0:
-        _LOGGER.error("Expected one config entry from configuration flow, got less")
-        return False
-
-    if len(configEntries) > 1:
-        _LOGGER.error("Expected one config entry from configuration flow, got more")
-        return False
-
-    serial_port = configEntries[0].data['serial_port']
-    code = configEntries[0].data['code']
-    configfile = configEntries[0].data['config_file']
-
-    stick = DuofernStickThreaded(serial_port=serial_port, system_code=code, config_file_json=configfile,
-                                 ephemeral=False)
-    stick.updating_interval = 5*60
-
-    _registerServices(hass, stick, configEntries[0])
-    _registerUpdateHassFromStickCallback(hass, stick)
-    _registerStartStickHook(hass, stick)
-
-    setupDomainData(hass, stick)
-
+    """Legacy YAML setup is intentionally handled by the config entry instead."""
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Setup the Duofern Config entries (entities, devices, etc...)"""
-    await hass.config_entries.async_forward_entry_setups(entry, DUOFERN_COMPONENTS)
+    """Set up the stick and its platforms for a config entry."""
+    if DOMAIN in hass.data:
+        raise ValueError("Only one Duofern config entry can be active")
+    stick = await hass.async_add_executor_job(partial(
+        DuofernStickThreaded,
+        serial_port=entry.data['serial_port'],
+        system_code=entry.data['code'],
+        config_file_json=entry.data['config_file'],
+        ephemeral=False,
+    ))
+    stick.updating_interval = 5 * 60
+    setupDomainData(hass, stick)
+
+    platforms_started = False
+    try:
+        _registerUpdateHassFromStickCallback(hass, stick)
+        _registerServices(hass)
+        if hass.is_running:
+            stick.start()
+        else:
+            _registerStartStickHook(hass, stick)
+
+        platforms_started = True
+        await hass.config_entries.async_forward_entry_setups(entry, DUOFERN_COMPONENTS)
+    except BaseException:
+        if platforms_started:
+            try:
+                await hass.config_entries.async_unload_platforms(entry, DUOFERN_COMPONENTS)
+            except Exception:
+                _LOGGER.exception("Failed to unload platforms after setup failure")
+        async_unload_services(hass)
+        remove_start_listener = hass.data.get(DOMAIN, {}).pop('remove_start_listener', None)
+        if remove_start_listener is not None:
+            remove_start_listener()
+        try:
+            await hass.async_add_executor_job(_stop_stick, stick)
+        finally:
+            if hass.data.get(DOMAIN, {}).get('stick') is stick:
+                hass.data.pop(DOMAIN, None)
+        raise
 
     return True
 
 
 def _registerStartStickHook(hass: HomeAssistant, stick: DuofernStickThreaded) -> None:
+    @callback
     def started_callback(event: Any) -> None:
-        stick.start()  # Start the stick when ha is ready
+        data = hass.data.get(DOMAIN)
+        if data is None or data['stick'] is not stick:
+            return
+        data.pop('remove_start_listener', None)
+        stick.start()
 
-    hass.bus.listen("homeassistant_started", started_callback)
+    remove_listener = hass.bus.async_listen_once("homeassistant_started", started_callback)
+    hass.data[DOMAIN]['remove_start_listener'] = remove_listener
+
+
+def _stop_stick(stick: DuofernStickThreaded) -> None:
+    # Thread.start() can return before pyduofern's run() sets running to True.
+    while stick.is_alive() and not stick.running:
+        time.sleep(0.01)
+
+    try:
+        stick.sync_devices()
+    except Exception:
+        _LOGGER.exception("Synchronizing Duofern devices before unload failed")
+
+    try:
+        stick.stop()
+    finally:
+        try:
+            if stick.ident is not None:
+                stick.join()
+        finally:
+            stick.serial_connection.close()
 
 
 def _registerUpdateHassFromStickCallback(hass: HomeAssistant, stick: DuofernStickThreaded) -> None:
@@ -159,7 +175,7 @@ def _registerUpdateHassFromStickCallback(hass: HomeAssistant, stick: DuofernStic
     stick.add_updates_callback(update_callback)
 
 
-def _registerServices(hass: HomeAssistant, stick: DuofernStickThreaded, entry: ConfigEntry) -> None:
+def _registerServices(hass: HomeAssistant) -> None:
     def start_pairing(call: ServiceCall) -> None:
         _LOGGER.warning("start pairing")
         getDuofernStick(hass).pair(call.data.get('timeout', 60))
@@ -169,12 +185,13 @@ def _registerServices(hass: HomeAssistant, stick: DuofernStickThreaded, entry: C
         getDuofernStick(hass).unpair(call.data.get('timeout', 60))
 
     def sync_devices(call: ServiceCall) -> None:
-        stick.sync_devices()
+        getDuofernStick(hass).sync_devices()
 
     def dump_device_state(call: ServiceCall) -> None:
         _LOGGER.warning(getDuofernStick(hass).duofern_parser.modules)
 
     def clean_config(call: ServiceCall) -> None:
+        stick = getDuofernStick(hass)
         stick.clean_config()
         stick.duofern_parser.modules = {'by_code': {}}
         stick.sync_devices()
@@ -243,10 +260,9 @@ def _registerServices(hass: HomeAssistant, stick: DuofernStickThreaded, entry: C
         vol.Optional('period_minutes', default=5): cv.positive_float,
     })
 
-    hass.services.register(DOMAIN, 'start_pairing', start_pairing, PAIRING_SCHEMA)
-    hass.services.register(DOMAIN, 'start_unpairing', start_unpairing, PAIRING_SCHEMA)
-    hass.services.register(DOMAIN, 'sync_devices', sync_devices)
-    #hass.services.register(DOMAIN, 'clean_config', clean_config)
-    hass.services.register(DOMAIN, 'dump_device_state', dump_device_state)
-    hass.services.register(DOMAIN, 'ask_for_update', ask_for_update, UPDATE_SCHEMA)
-    hass.services.register(DOMAIN, 'set_update_interval', set_update_interval, UPDATE_INTERVAL_SCHEMA)
+    hass.services.async_register(DOMAIN, 'start_pairing', start_pairing, PAIRING_SCHEMA)
+    hass.services.async_register(DOMAIN, 'start_unpairing', start_unpairing, PAIRING_SCHEMA)
+    hass.services.async_register(DOMAIN, 'sync_devices', sync_devices)
+    hass.services.async_register(DOMAIN, 'dump_device_state', dump_device_state)
+    hass.services.async_register(DOMAIN, 'ask_for_update', ask_for_update, UPDATE_SCHEMA)
+    hass.services.async_register(DOMAIN, 'set_update_interval', set_update_interval, UPDATE_INTERVAL_SCHEMA)
